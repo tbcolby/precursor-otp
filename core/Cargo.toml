@@ -1,0 +1,15 @@
+[package]
+name = "otp-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure logic for One-Time Pad: pads with persistent use tracking, hex, screen state. No Xous dependencies, unit-tested on the host"
+license = "Apache-2.0"
+
+# Keep this crate free of xous/gam/pddb so `cargo test` runs on any machine.
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+serde_json = "1.0"
