@@ -1,0 +1,11 @@
+{
+    "otp": {
+        "context_name": "One-Time Pad",
+        "menu_name": {
+            "appmenu.otp": {
+                "en": "One-Time Pad",
+                "en-tts": "One-Time Pad"
+            }
+        }
+    }
+}
