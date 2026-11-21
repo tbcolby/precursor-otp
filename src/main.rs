@@ -1,124 +1,102 @@
-//! Precursor One-Time Pad
+//! One-Time Pad: two-party one-time pads with persistent use tracking for
+//! Precursor.
 //!
-//! Generate TRNG-powered one-time pads, encrypt and decrypt
-//! messages with theoretically unbreakable XOR encryption.
-
-#![cfg_attr(target_os = "none", no_std)]
-#![cfg_attr(target_os = "none", no_main)]
-
+//! This file only routes messages. Pad logic and the screen state machine
+//! live in `otp-core` (host-tested); `app.rs` draws and talks to the PDDB.
 
 mod app;
-mod pad;
-mod rng;
-mod storage;
-mod ui;
 
-use app::OtpApp;
-use rng::Rng;
-use num_traits::FromPrimitive;
-use num_traits::ToPrimitive;
+use num_traits::{FromPrimitive, ToPrimitive};
+use precursor_appkit::{app as kit, keys, pump, store};
 
+/// xous-names server name. Any unique string; NOT the GAM app name.
 const SERVER_NAME: &str = "_One-Time Pad_";
-const APP_NAME: &str = "One-Time Pad";
 
 #[derive(Debug, num_derive::FromPrimitive, num_derive::ToPrimitive)]
-enum AppOp {
+pub(crate) enum AppOp {
     Redraw = 0,
-    Rawkeys = 1,
-    FocusChange = 2,
-    Quit = 255,
+    Rawkeys,
+    FocusChange,
+    Tick,
+    BasisChanged,
+    Quit,
+}
+
+/// The 1 s tick only runs while a secret is on screen (for the auto-hide
+/// timeout) and the app is in front.
+fn sync_pump(pump: &pump::Pump, focused: bool, app: &app::App) {
+    if focused && app.needs_tick() {
+        pump.run();
+    } else {
+        pump.stop();
+    }
 }
 
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
-    log::info!("One-Time Pad starting, PID {}", xous::process::id());
+    log::info!("otp PID is {}", xous::process::id());
 
     let xns = xous_names::XousNames::new().unwrap();
-    let sid = xns
-        .register_name(SERVER_NAME, None)
-        .expect("can't register server");
-    let gam = gam::Gam::new(&xns).expect("can't connect to GAM");
-    let rng = Rng::new(&xns);
+    let sid = xns.register_name(SERVER_NAME, None).expect("can't register server");
 
-    let token = gam
-        .register_ux(gam::UxRegistration {
-            app_name: String::from(gam::APP_NAME_OTP),
-            ux_type: gam::UxType::Framebuffer,
-            predictor: None,
-            listener: sid.to_array(),
-            redraw_id: AppOp::Redraw.to_u32().unwrap(),
-            gotinput_id: None,
-            audioframe_id: None,
-            rawkeys_id: Some(AppOp::Rawkeys.to_u32().unwrap()),
-            focuschange_id: Some(AppOp::FocusChange.to_u32().unwrap()),
-        })
-        .expect("couldn't register UX")
-        .unwrap();
+    // GAM app name comes from apps/manifest.json key "otp".
+    let reg = kit::register(
+        &xns,
+        sid,
+        gam::APP_NAME_OTP,
+        gam::UxType::Framebuffer,
+        kit::Opcodes {
+            redraw: AppOp::Redraw.to_u32().unwrap(),
+            rawkeys: Some(AppOp::Rawkeys.to_u32().unwrap()),
+            focus_change: Some(AppOp::FocusChange.to_u32().unwrap()),
+            got_input: None,
+        },
+    );
 
-    let content = gam
-        .request_content_canvas(token)
-        .expect("couldn't get canvas");
-    let screensize = gam
-        .get_canvas_bounds(content)
-        .expect("couldn't get dimensions");
-    log::info!("Canvas size: {:?}", screensize);
+    let store = store::Store::open(app::DICT);
+    store::watch_bases(xous::connect(sid).unwrap(), AppOp::BasisChanged.to_usize().unwrap());
+    let pump = pump::Pump::spawn(xous::connect(sid).unwrap(), AppOp::Tick.to_usize().unwrap(), 1000);
 
-    let mut app = OtpApp::new();
-    app.init_storage();
-    let mut allow_redraw = true;
-    ui::draw(&app, &gam, content);
+    let mut app = app::App::new(&xns, reg.screen, store);
+    let mut focused = false;
 
     loop {
         let msg = xous::receive_message(sid).unwrap();
         match FromPrimitive::from_usize(msg.body.id()) {
-            Some(AppOp::Redraw) => {
-                if allow_redraw {
-                    app.needs_redraw = true;
-                    ui::draw(&app, &gam, content);
-                }
-            }
+            Some(AppOp::Redraw) => app.draw(),
             Some(AppOp::Rawkeys) => xous::msg_scalar_unpack!(msg, k1, k2, k3, k4, {
-                let keys = [
-                    core::char::from_u32(k1 as u32).unwrap_or('\u{0000}'),
-                    core::char::from_u32(k2 as u32).unwrap_or('\u{0000}'),
-                    core::char::from_u32(k3 as u32).unwrap_or('\u{0000}'),
-                    core::char::from_u32(k4 as u32).unwrap_or('\u{0000}'),
-                ];
-                let mut should_quit = false;
-                for &key in keys.iter() {
-                    if key != '\u{0000}' {
-                        if !app.handle_key(key, &rng) {
-                            should_quit = true;
-                            break;
-                        }
+                for key in keys::decode_rawkeys([k1, k2, k3, k4]) {
+                    if app.on_key(key) == app::Action::Leave {
+                        kit::leave(app.screen());
                     }
                 }
-                if should_quit { break; }
-                if app.needs_redraw && allow_redraw {
-                    ui::draw(&app, &gam, content);
-                    app.needs_redraw = false;
-                }
+                app.draw();
+                sync_pump(&pump, focused, &app);
             }),
-            Some(AppOp::FocusChange) => xous::msg_scalar_unpack!(msg, state_code, _, _, _, {
-                match gam::FocusState::convert_focus_change(state_code) {
-                    gam::FocusState::Background => {
-                        allow_redraw = false;
-                        app.save_state();
-                    }
+            Some(AppOp::FocusChange) => xous::msg_scalar_unpack!(msg, code, _, _, _, {
+                match kit::focus_state(code) {
                     gam::FocusState::Foreground => {
-                        allow_redraw = true;
-                        ui::draw(&app, &gam, content);
+                        focused = true;
+                        app.on_foreground();
+                    }
+                    gam::FocusState::Background => {
+                        focused = false;
+                        app.on_background();
                     }
                 }
+                sync_pump(&pump, focused, &app);
             }),
+            Some(AppOp::Tick) => {
+                app.on_tick();
+                pump::ack(&msg);
+                sync_pump(&pump, focused, &app);
+            }
+            Some(AppOp::BasisChanged) => app.reload(),
             Some(AppOp::Quit) => break,
-            _ => log::warn!("unknown opcode: {:?}", msg.body.id()),
+            None => log::warn!("unknown opcode {:?}", msg.body.id()),
         }
     }
-
-    app.save_state();
-    xns.unregister_server(sid).unwrap();
-    xous::destroy_server(sid).unwrap();
-    xous::terminate_process(0)
+    pump.quit();
+    kit::shutdown(&xns, sid)
 }
